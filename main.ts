@@ -11,9 +11,10 @@
 //      when a single transparent value allows dropping the alpha channel.
 //   4. For each form, filter the rows several ways (fixed filters, minimum-signed-sum,
 //      fewest-distinct-pairs, lowest row entropy) and screen them with zlib level 6.
-//   5. Re-deflate the finalists at level 9 (default and filtered strategies) and also run a
-//      brute-force per-row filter search (each row's five filters weighed by deflate after the
-//      bytes already chosen) on the best form. Write the smallest complete PNG.
+//   5. Re-deflate the finalists at level 9 and also run a brute-force per-row filter search
+//      (each row's two lowest-entropy filters weighed by deflate after the bytes already
+//      chosen) on the best form; try the remaining deflate settings on the winner and write
+//      the smallest complete PNG.
 //
 // Node built-ins only. One run answers every instance in /input (MAKEFUN_INPUT_DIR /
 // MAKEFUN_OUTPUT_DIR override the roots for local runs, as in the kit starter).
@@ -284,7 +285,7 @@ function paletteForm(rgba, colours, order) {
   const u32 = wordsOf(rgba);
   const indices = new Uint8Array(u32.length);
   for (let i = 0; i < u32.length; i++) indices[i] = index.get(u32[i]);
-  return { colourType: 3, bpp: 1, samples: indices, plte, trns };
+  return { colourType: 3, bpp: 1, samples: indices, plte, trns, kind: order === 'count' ? 'palette-count' : 'palette-luminance' };
 }
 
 // The lossless forms worth screening for this image.
@@ -306,7 +307,7 @@ function formsOf(rgba) {
     ct = opaque || key !== null ? 2 : 6;
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
-  forms.push({ colourType: ct, bpp: CHANNELS[ct], samples: samplesOf(rgba, ct), plte: null, trns });
+  forms.push({ colourType: ct, bpp: CHANNELS[ct], samples: samplesOf(rgba, ct), plte: null, trns, kind: 'channels' });
   return forms;
 }
 
@@ -370,9 +371,72 @@ function entropyScore(row) {
 const BRUTE_CONTEXT = 32768;
 const BRUTE_LEVEL = 4;
 
-// Filtered raw data for `choice`: a fixed filter 0..4, or 'minsum' / 'pairs' / 'entropy'
-// (per-row heuristic, lower type on a tie), or 'brute' (per-row deflate weighing).
-function filtered(samples, width, height, bpp, choice) {
+// Filtered raw data with one fixed filter type for every row.
+function filteredFixed(samples, width, height, bpp, type) {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    raw[at] = type;
+    filterRow(type, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
+  }
+  return raw;
+}
+
+// The three per-row heuristic filterings in one pass: each row's five trials are filtered once,
+// costed three ways (minimum signed sum, fewest distinct byte pairs, lowest byte entropy), and
+// each heuristic's winning trial is copied into its own raw buffer. Lower type wins a tie.
+function filteredHeuristics(samples, width, height, bpp) {
+  const stride = width * bpp;
+  const size = height * (stride + 1);
+  const raws = { minsum: new Uint8Array(size), pairs: new Uint8Array(size), entropy: new Uint8Array(size) };
+  const trial = Array.from({ length: 5 }, (_, t) => {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    return row;
+  });
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    let bestMinsum = Infinity;
+    let bestPairs = Infinity;
+    let bestEntropy = Infinity;
+    let typeMinsum = 0;
+    let typePairs = 0;
+    let typeEntropy = 0;
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+      const row = trial[t].subarray(1);
+      const cMinsum = signedSum(row);
+      if (cMinsum < bestMinsum) {
+        bestMinsum = cMinsum;
+        typeMinsum = t;
+      }
+      const cPairs = pairsOf(row);
+      if (cPairs < bestPairs) {
+        bestPairs = cPairs;
+        typePairs = t;
+      }
+      const cEntropy = entropyScore(row);
+      if (cEntropy < bestEntropy) {
+        bestEntropy = cEntropy;
+        typeEntropy = t;
+      }
+    }
+    raws.minsum.set(trial[typeMinsum], at);
+    raws.pairs.set(trial[typePairs], at);
+    raws.entropy.set(trial[typeEntropy], at);
+  }
+  return raws;
+}
+
+// Brute-force per-row filter search: each row's five filters are shortlisted to the two with the
+// lowest byte entropy, then weighed by deflate after the 32 KiB already chosen (level 4); the
+// smaller stream wins, the lower filter type on a tie.
+function filteredBrute(samples, width, height, bpp) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
   const trial = Array.from({ length: 5 }, (_, t) => {
@@ -384,30 +448,24 @@ function filtered(samples, width, height, bpp, choice) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
-    if (typeof choice === 'number') {
-      raw[at] = choice;
-      filterRow(choice, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
-      continue;
-    }
-    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
-    let type = 0;
-    let best = Infinity;
+    const costs = [0, 0, 0, 0, 0];
     for (let t = 0; t < 5; t++) {
       filterRow(t, cur, prev, bpp, trial[t].subarray(1));
-      let cost;
-      if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
-      else if (choice === 'pairs') cost = pairsOf(trial[t].subarray(1));
-      else if (choice === 'entropy') cost = entropyScore(trial[t].subarray(1));
-      else {
-        cost = deflateSync(
-          trial[t],
-          before.length === 0
-            ? { level: BRUTE_LEVEL, memLevel: 9 }
-            : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before },
-        ).length;
-      }
-      if (cost < best) {
-        best = cost;
+      costs[t] = entropyScore(trial[t].subarray(1));
+    }
+    const shortlist = [0, 1, 2, 3, 4].sort((a, b) => costs[a] - costs[b] || a - b).slice(0, 2);
+    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
+    let type = shortlist[0];
+    let best = Infinity;
+    for (const t of shortlist) {
+      const len = deflateSync(
+        trial[t],
+        before.length === 0
+          ? { level: BRUTE_LEVEL, memLevel: 9 }
+          : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before },
+      ).length;
+      if (len < best || (len === best && t < type)) {
+        best = len;
         type = t;
       }
     }
@@ -418,43 +476,71 @@ function filtered(samples, width, height, bpp, choice) {
 
 // ---------- Compression search ----------
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
-const FINAL_OPTS = [
-  { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
+const FINAL_OPTS = { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+// Extra deflate settings tried on the winning filtered data only.
+const WINNER_OPTS = [
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
+  { level: 9, memLevel: 8, strategy: constants.Z_FIXED },
+  { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
 ];
-const CHOICES = [0, 1, 2, 3, 4, 'minsum', 'pairs', 'entropy'];
 const FIXED_OVERHEAD = 8 + 25 + 12 + 12; // signature + IHDR + IDAT framing + IEND
 
 function chunkBytes(form) {
   return (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 }
 
+// The filtered candidates worth screening for a form. A frequency-ordered palette is screened
+// unfiltered only (its indices are categorical; filtering them adds noise), a luminance-ordered
+// palette also gets the per-row heuristics, and channel forms get fixed filters too.
+function candidatesOf(form, width, height) {
+  const out = [];
+  const add = (choice, data) => out.push({ form, choice, data });
+  add(0, filteredFixed(form.samples, width, height, form.bpp, 0));
+  if (form.kind === 'palette-count') return out;
+  const heur = filteredHeuristics(form.samples, width, height, form.bpp);
+  add('minsum', heur.minsum);
+  add('pairs', heur.pairs);
+  add('entropy', heur.entropy);
+  if (form.kind === 'channels') {
+    add(1, filteredFixed(form.samples, width, height, form.bpp, 1));
+    add(2, filteredFixed(form.samples, width, height, form.bpp, 2));
+    add(4, filteredFixed(form.samples, width, height, form.bpp, 4));
+  }
+  return out;
+}
+
 function squeeze(rgba, width, height) {
   const forms = formsOf(rgba);
-  // Screen every form x filter choice at level 6.
+  // Screen every candidate at level 6.
   const screened = [];
   for (const form of forms) {
     const chunks = chunkBytes(form);
-    for (const choice of CHOICES) {
-      const data = filtered(form.samples, width, height, form.bpp, choice);
-      const z = deflateSync(data, SCREEN_OPTS);
-      screened.push({ form, choice, data, weight: z.length + chunks });
+    for (const cand of candidatesOf(form, width, height)) {
+      const z = deflateSync(cand.data, SCREEN_OPTS);
+      screened.push({ ...cand, weight: z.length + chunks });
     }
   }
   screened.sort((a, b) => a.weight - b.weight);
-  // Finalists: the three best screened candidates, plus a brute-force search on the best form.
-  const finalists = screened.slice(0, 3);
+  // Finalists: the two best screened candidates, plus a brute-force search on the best form.
+  const finalists = screened.slice(0, 2);
   const bestForm = screened[0].form;
-  finalists.push({ form: bestForm, choice: 'brute', data: filtered(bestForm.samples, width, height, bestForm.bpp, 'brute') });
+  finalists.push({ form: bestForm, choice: 'brute', data: filteredBrute(bestForm.samples, width, height, bestForm.bpp) });
   let best = null;
   for (const cand of finalists) {
     const chunks = chunkBytes(cand.form);
-    for (const opts of FINAL_OPTS) {
-      const z = deflateSync(cand.data, opts);
-      const total = z.length + chunks + FIXED_OVERHEAD;
-      if (best === null || total < best.total) {
-        best = { form: cand.form, idat: new Uint8Array(z.buffer, z.byteOffset, z.length), total };
-      }
+    const z = deflateSync(cand.data, FINAL_OPTS);
+    const total = z.length + chunks + FIXED_OVERHEAD;
+    if (best === null || total < best.total) {
+      best = { form: cand.form, data: cand.data, idat: new Uint8Array(z.buffer, z.byteOffset, z.length), total };
+    }
+  }
+  // Squeeze the winner's filtered data with the remaining deflate settings.
+  const chunks = chunkBytes(best.form);
+  for (const opts of WINNER_OPTS) {
+    const z = deflateSync(best.data, opts);
+    const total = z.length + chunks + FIXED_OVERHEAD;
+    if (total < best.total) {
+      best = { ...best, idat: new Uint8Array(z.buffer, z.byteOffset, z.length), total };
     }
   }
   return pngBytes(width, height, best.form.colourType, best.form.plte, best.form.trns, best.idat);

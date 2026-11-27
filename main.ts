@@ -12,9 +12,9 @@
 //   4. For each form, filter the rows several ways (fixed filters, minimum-signed-sum,
 //      fewest-distinct-pairs, lowest row entropy) and screen them with zlib level 6.
 //   5. Re-deflate the finalists at level 9 and also run a brute-force per-row filter search
-//      (each row's two lowest-entropy filters weighed by deflate after the bytes already
-//      chosen) on the best form; try the remaining deflate settings on the winner and write
-//      the smallest complete PNG.
+//      (each row's five filters weighed by deflate after the bytes already chosen) on every
+//      form but the frequency-ordered palette; try the remaining deflate settings on the
+//      winner and write the smallest complete PNG.
 //
 // Node built-ins only. One run answers every instance in /input (MAKEFUN_INPUT_DIR /
 // MAKEFUN_OUTPUT_DIR override the roots for local runs, as in the kit starter).
@@ -369,7 +369,7 @@ function entropyScore(row) {
 }
 
 const BRUTE_CONTEXT = 32768;
-const BRUTE_LEVEL = 4;
+const BRUTE_LEVEL = 6;
 
 // Filtered raw data with one fixed filter type for every row.
 function filteredFixed(samples, width, height, bpp, type) {
@@ -433,9 +433,8 @@ function filteredHeuristics(samples, width, height, bpp) {
   return raws;
 }
 
-// Brute-force per-row filter search: each row's five filters are shortlisted to the two with the
-// lowest byte entropy, then weighed by deflate after the 32 KiB already chosen (level 4); the
-// smaller stream wins, the lower filter type on a tie.
+// Brute-force per-row filter search: each row's five filters are weighed by deflate after the
+// 32 KiB already chosen (level 6); the smaller stream wins, the lower filter type on a tie.
 function filteredBrute(samples, width, height, bpp) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
@@ -448,23 +447,18 @@ function filteredBrute(samples, width, height, bpp) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
-    const costs = [0, 0, 0, 0, 0];
-    for (let t = 0; t < 5; t++) {
-      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
-      costs[t] = entropyScore(trial[t].subarray(1));
-    }
-    const shortlist = [0, 1, 2, 3, 4].sort((a, b) => costs[a] - costs[b] || a - b).slice(0, 2);
+    for (let t = 0; t < 5; t++) filterRow(t, cur, prev, bpp, trial[t].subarray(1));
     const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
-    let type = shortlist[0];
+    let type = 0;
     let best = Infinity;
-    for (const t of shortlist) {
+    for (let t = 0; t < 5; t++) {
       const len = deflateSync(
         trial[t],
         before.length === 0
           ? { level: BRUTE_LEVEL, memLevel: 9 }
           : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before },
       ).length;
-      if (len < best || (len === best && t < type)) {
+      if (len < best) {
         best = len;
         type = t;
       }
@@ -521,10 +515,13 @@ function squeeze(rgba, width, height) {
     }
   }
   screened.sort((a, b) => a.weight - b.weight);
-  // Finalists: the two best screened candidates, plus a brute-force search on the best form.
+  // Finalists: the two best screened candidates, plus a brute-force search on every form but
+  // the frequency-ordered palette (whose indices filter as noise; unfiltered already screens it).
   const finalists = screened.slice(0, 2);
-  const bestForm = screened[0].form;
-  finalists.push({ form: bestForm, choice: 'brute', data: filteredBrute(bestForm.samples, width, height, bestForm.bpp) });
+  for (const form of forms) {
+    if (form.kind === 'palette-count') continue;
+    finalists.push({ form, choice: 'brute', data: filteredBrute(form.samples, width, height, form.bpp) });
+  }
   let best = null;
   for (const cand of finalists) {
     const chunks = chunkBytes(cand.form);
